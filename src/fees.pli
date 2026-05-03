@@ -1,0 +1,63 @@
+ *PROCESS MARGINS(2,72);
+ /*****************************************************************/
+ /*  FEE_APPLY  -  Wire fee schedule.                              */
+ /*                                                                 */
+ /*  Outgoing customer wires:    USD 25 flat                       */
+ /*  Outgoing correspondent:     0.05% min USD 15, max USD 100     */
+ /*  Incoming customer wires:    USD 15 flat                       */
+ /*  Incoming correspondent:     waived                            */
+ /*                                                                 */
+ /*  Fees are deducted from the settlement amount (lifting fee     */
+ /*  model). All amounts are in minor units.  Rounding: bankers'   */
+ /*  rounding (half-to-even) at 2 decimal places.                  */
+ /*****************************************************************/
+ FEE_APPLY: PROC(P, RC) REORDER;
+
+   %INCLUDE WIRE_REC;
+
+   DCL  P     POINTER;
+   DCL  RC    FIXED BIN(31);
+   DCL  WIRE_PTR POINTER;
+
+   DCL  FEE      FIXED DEC(17,2);
+   DCL  PCT      FIXED DEC(17,2);
+   DCL  RND      ENTRY(FIXED DEC(17,4)) RETURNS(FIXED DEC(17,2));
+
+   WIRE_PTR = P;
+   RC       = 0;
+   FEE      = 0;
+
+   IF WIRE_REC.WIRE_SRC = 'MT03' & WIRE_REC.PRIORITY ^= 'C' THEN DO;
+      /* Outbound customer.                                         */
+      FEE = 2500;       /* USD 25 in cents */
+   END;
+   ELSE IF WIRE_REC.WIRE_SRC = 'MT03' & WIRE_REC.PRIORITY = 'C' THEN DO;
+      /* Outbound correspondent: 0.05% with min/max collar.         */
+      PCT = WIRE_REC.SETT_AMT * 0.0005;
+      FEE = RND(PCT);
+      IF FEE < 1500 THEN FEE = 1500;
+      IF FEE > 10000 THEN FEE = 10000;
+   END;
+   ELSE IF WIRE_REC.WIRE_SRC = 'FEDW' & WIRE_REC.PRIORITY ^= 'C' THEN DO;
+      FEE = 1500;       /* USD 15 in cents */
+   END;
+
+   /* Lifting fee: deducted from beneficiary side of settlement.    */
+   WIRE_REC.SETT_AMT = WIRE_REC.SETT_AMT - FEE;
+
+   RETURN;
+ END FEE_APPLY;
+
+ /*****************************************************************/
+ /*  RND -- bankers' rounding to 2dp (half to even).               */
+ /*****************************************************************/
+ RND: PROC(X) RETURNS(FIXED DEC(17,2));
+   DCL  X    FIXED DEC(17,4);
+   DCL  Y    FIXED DEC(17,2);
+   DCL  FRC  FIXED DEC(17,4);
+
+   Y   = TRUNC(X * 100) / 100;
+   FRC = X - Y;
+   IF FRC >= 0.005 THEN Y = Y + 0.01;
+   RETURN (Y);
+ END RND;

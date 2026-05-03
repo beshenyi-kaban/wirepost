@@ -1,0 +1,118 @@
+ *PROCESS MARGINS(2,72);
+ /*****************************************************************/
+ /*  POST_GL  -  Post the wire as a debit/credit pair to DB2.      */
+ /*                                                                 */
+ /*  Steps:                                                        */
+ /*    1.  Idempotency check on (SENDER_BIC, TXN_REF).             */
+ /*    2.  Allocate the next journal sequence number.              */
+ /*    3.  Insert the debit and credit legs in a single UoW.       */
+ /*    4.  Commit; update WIRE_REC.WIRE_SEQNO.                     */
+ /*****************************************************************/
+ POST_GL: PROC(P, RC) REORDER;
+
+   %INCLUDE WIRE_REC;
+
+   DCL  P     POINTER;
+   DCL  RC    FIXED BIN(31);
+   DCL  WIRE_PTR POINTER;
+
+   DCL  SQLCODE  FIXED BIN(31);
+   DCL  NEXT_SEQ FIXED DEC(15,0);
+   DCL  HIT      FIXED BIN(31);
+   DCL  DR_ACCT  CHAR(16);
+   DCL  CR_ACCT  CHAR(16);
+   DCL  AMT      FIXED DEC(17,2);
+   DCL  SQLSTMT  CHAR(2000) VARYING;
+
+   /*EXEC SQL INCLUDE SQLCA;*/
+
+   WIRE_PTR = P;
+   RC       = 0;
+
+   /* ---- 1. Idempotency ----------------------------------------- */
+   EXEC SQL
+     SELECT COUNT(*) INTO :HIT FROM WIRE.IDEMP
+      WHERE FP = :WIRE_REC.SENDER_BIC || :WIRE_REC.TXN_REF;
+   IF HIT > 0 THEN DO;
+      WIRE_REC.STATUS_CD = 'DUP ';
+      RC = 41; RETURN;
+   END;
+
+   /* ---- 2. Sequence number ------------------------------------- */
+   EXEC SQL
+     SELECT JNL_SEQ INTO :NEXT_SEQ FROM WIRE.SEQNO;
+   NEXT_SEQ = NEXT_SEQ + 1;
+   EXEC SQL
+     UPDATE WIRE.SEQNO SET JNL_SEQ = :NEXT_SEQ;
+   WIRE_REC.WIRE_SEQNO = NEXT_SEQ;
+
+   /* ---- 3. Journal legs ---------------------------------------- */
+   /*   Customer outgoing:  Dr customer DDA   Cr nostro             */
+   /*   Customer incoming:  Dr nostro         Cr customer DDA       */
+   IF WIRE_REC.WIRE_SRC = 'MT03' THEN DO;
+      DR_ACCT = LOOKUP_DDA(WIRE_REC.ORDER_CUST);
+      CR_ACCT = '1000000000NOSTRO';
+   END;
+   ELSE DO;
+      DR_ACCT = '1000000000NOSTRO';
+      CR_ACCT = LOOKUP_DDA(WIRE_REC.BENE_ACCT);
+   END;
+
+   AMT = WIRE_REC.SETT_AMT;
+
+   /* Dynamic SQL is required because the journal table is sharded */
+   /* by month and the current shard name is built at runtime.     */
+   SQLSTMT =
+     'INSERT INTO WIRE.JNL_'
+     || SUBSTR(WIRE_REC.WIRE_RCVD_TS,1,4)
+     || SUBSTR(WIRE_REC.WIRE_RCVD_TS,6,2)
+     || ' (SEQNO, ACCT, DR_CR, CCY, AMT, REF) VALUES ('
+     || TRIM(CHAR(NEXT_SEQ)) || ', '''
+     || DR_ACCT || ''', ''D'', '''
+     || WIRE_REC.SETT_CCY || ''', '
+     || TRIM(CHAR(AMT)) || ', '''
+     || WIRE_REC.TXN_REF || ''')';
+
+   EXEC SQL EXECUTE IMMEDIATE :SQLSTMT;
+   IF SQLCODE ^= 0 THEN DO; RC = 42; RETURN; END;
+
+   SQLSTMT =
+     'INSERT INTO WIRE.JNL_'
+     || SUBSTR(WIRE_REC.WIRE_RCVD_TS,1,4)
+     || SUBSTR(WIRE_REC.WIRE_RCVD_TS,6,2)
+     || ' (SEQNO, ACCT, DR_CR, CCY, AMT, REF) VALUES ('
+     || TRIM(CHAR(NEXT_SEQ)) || ', '''
+     || CR_ACCT || ''', ''C'', '''
+     || WIRE_REC.SETT_CCY || ''', '
+     || TRIM(CHAR(AMT)) || ', '''
+     || WIRE_REC.TXN_REF || ''')';
+
+   EXEC SQL EXECUTE IMMEDIATE :SQLSTMT;
+   IF SQLCODE ^= 0 THEN DO; RC = 43; RETURN; END;
+
+   /* ---- 4. Idempotency record + commit ------------------------- */
+   EXEC SQL
+     INSERT INTO WIRE.IDEMP(FP, TS) VALUES
+       (:WIRE_REC.SENDER_BIC || :WIRE_REC.TXN_REF, CURRENT TIMESTAMP);
+
+   EXEC SQL COMMIT;
+
+   WIRE_REC.STATUS_CD = 'POST';
+   RETURN;
+ END POST_GL;
+
+ /*****************************************************************/
+ /*  LOOKUP_DDA  -- resolve customer free-form name/account to     */
+ /*                 internal DDA account number.                   */
+ /*****************************************************************/
+ LOOKUP_DDA: PROC(KEYV) RETURNS(CHAR(16));
+   DCL  KEYV   CHAR(*);
+   DCL  ACCT   CHAR(16);
+   DCL  SQLCODE FIXED BIN(31);
+   EXEC SQL
+     SELECT DDA_ACCT INTO :ACCT FROM WIRE.CUST
+      WHERE CUST_KEY = :KEYV
+      FETCH FIRST 1 ROW ONLY;
+   IF SQLCODE ^= 0 THEN RETURN ('SUSPENSE0000000');
+   RETURN (ACCT);
+ END LOOKUP_DDA;

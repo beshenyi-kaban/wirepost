@@ -1,0 +1,107 @@
+ *PROCESS MARGINS(2,72);
+ /*****************************************************************/
+ /*  FX_CONVERT  -  Convert TXN_AMT (in TXN_CCY) to SETT_CCY.       */
+ /*                                                                 */
+ /*  Rates are loaded once per batch from DD:FXRATE. The file is   */
+ /*  CCY1|CCY2|MID|SPREAD with USD as the pivot. Cross-currency    */
+ /*  conversions go through USD.                                   */
+ /*                                                                 */
+ /*  The bank charges half the spread to the customer regardless   */
+ /*  of direction (i.e. customer always pays).                     */
+ /*****************************************************************/
+ FX_CONVERT: PROC(P, RC) REORDER;
+
+   %INCLUDE WIRE_REC;
+
+   DCL  P     POINTER;
+   DCL  RC    FIXED BIN(31);
+   DCL  WIRE_PTR POINTER;
+
+   DCL  GET_RATE  ENTRY(CHAR(3), CHAR(3))
+                  RETURNS(FIXED DEC(13,7));
+   DCL  R         FIXED DEC(13,7);
+   DCL  R_USD_FRM FIXED DEC(13,7);
+   DCL  R_USD_TO  FIXED DEC(13,7);
+
+   WIRE_PTR = P;
+   RC       = 0;
+
+   /* No-op when settling in the same currency.                     */
+   IF WIRE_REC.TXN_CCY = WIRE_REC.SETT_CCY THEN DO;
+      WIRE_REC.SETT_AMT = WIRE_REC.TXN_AMT;
+      WIRE_REC.FX_RATE  = 1;
+      RETURN;
+   END;
+
+   IF WIRE_REC.TXN_CCY = 'USD' | WIRE_REC.SETT_CCY = 'USD' THEN DO;
+      R = GET_RATE(WIRE_REC.TXN_CCY, WIRE_REC.SETT_CCY);
+      IF R = 0 THEN DO; RC = 31; RETURN; END;
+      WIRE_REC.SETT_AMT = WIRE_REC.TXN_AMT * R;
+      WIRE_REC.FX_RATE  = R;
+   END;
+   ELSE DO;
+      /* Cross via USD: TXN -> USD -> SETT.                         */
+      R_USD_FRM = GET_RATE(WIRE_REC.TXN_CCY, 'USD');
+      R_USD_TO  = GET_RATE('USD', WIRE_REC.SETT_CCY);
+      IF R_USD_FRM = 0 | R_USD_TO = 0 THEN DO;
+         RC = 32; RETURN;
+      END;
+      R = R_USD_FRM * R_USD_TO;
+      WIRE_REC.SETT_AMT = WIRE_REC.TXN_AMT * R;
+      WIRE_REC.FX_RATE  = R;
+   END;
+
+   RETURN;
+ END FX_CONVERT;
+
+ /*****************************************************************/
+ /*  GET_RATE  -- look up CCY1->CCY2 mid rate, half-spread loaded. */
+ /*****************************************************************/
+ GET_RATE: PROC(C1, C2) RETURNS(FIXED DEC(13,7));
+   DCL  C1   CHAR(3);
+   DCL  C2   CHAR(3);
+
+   DCL  1 FX_TBL(200) STATIC,
+          3 K1     CHAR(3),
+          3 K2     CHAR(3),
+          3 MID    FIXED DEC(13,7),
+          3 SPRD   FIXED DEC(13,7);
+   DCL  FX_N   FIXED BIN(31) STATIC INIT(0);
+   DCL  LOADED BIT(1) STATIC INIT('0'B);
+
+   DCL  FXRATE   FILE RECORD INPUT;
+   DCL  REC      CHAR(80) VARYING;
+   DCL  I        FIXED BIN(31);
+   DCL  P1       FIXED BIN(31);
+   DCL  P2       FIXED BIN(31);
+   DCL  P3       FIXED BIN(31);
+
+   IF ^LOADED THEN DO;
+      ON ENDFILE(FXRATE) GOTO FX_DONE;
+      OPEN FILE(FXRATE) RECORD INPUT;
+      DO WHILE ('1'B);
+         READ FILE(FXRATE) INTO(REC);
+         FX_N = FX_N + 1;
+         P1 = INDEX(REC, '|');
+         P2 = INDEX(SUBSTR(REC,P1+1), '|') + P1;
+         P3 = INDEX(SUBSTR(REC,P2+1), '|') + P2;
+         FX_TBL(FX_N).K1   = SUBSTR(REC, 1, 3);
+         FX_TBL(FX_N).K2   = SUBSTR(REC, P1+1, 3);
+         FX_TBL(FX_N).MID  = SUBSTR(REC, P2+1, P3-P2-1);
+         FX_TBL(FX_N).SPRD = SUBSTR(REC, P3+1);
+      END;
+   FX_DONE:
+      CLOSE FILE(FXRATE);
+      LOADED = '1'B;
+   END;
+
+   DO I = 1 TO FX_N;
+      IF FX_TBL(I).K1 = C1 & FX_TBL(I).K2 = C2 THEN
+         /* Bank takes half-spread; customer pays mid + spread/2.   */
+         RETURN (FX_TBL(I).MID + FX_TBL(I).SPRD / 2);
+      IF FX_TBL(I).K1 = C2 & FX_TBL(I).K2 = C1 THEN
+         /* Inverse direction.                                      */
+         RETURN (1 / (FX_TBL(I).MID - FX_TBL(I).SPRD / 2));
+   END;
+   RETURN (0);
+ END GET_RATE;

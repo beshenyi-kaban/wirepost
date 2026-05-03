@@ -1,0 +1,65 @@
+ *PROCESS MARGINS(2,72);
+ /*****************************************************************/
+ /*  ROUTE_LKUP  -  ABA / BIC lookup against the routing VSAM.     */
+ /*                                                                 */
+ /*  For Fedwire input, the sender ABA is already populated; we    */
+ /*  resolve the receiver ABA from the type 10 {3400} tag (the     */
+ /*  driver passes it via WIRE_REC.ABA_RTG).                       */
+ /*                                                                 */
+ /*  For SWIFT, we map RECVR_BIC -> ABA via a secondary index on   */
+ /*  the same VSAM cluster.                                        */
+ /*                                                                 */
+ /*  Inactive entries with a NEW_ROUTING value are followed once.  */
+ /*****************************************************************/
+ ROUTE_LKUP: PROC(P, RC) REORDER;
+
+   %INCLUDE WIRE_REC;
+   %INCLUDE ABA_TBL;
+
+   DCL  P     POINTER;
+   DCL  RC    FIXED BIN(31);
+   DCL  WIRE_PTR POINTER;
+   DCL  ABA_PTR  POINTER;
+
+   DCL  ABAFILE FILE RECORD KEYED ENV(VSAM);
+   DCL  KEYIN   CHAR(9);
+   DCL  HOPS    FIXED BIN(31);
+
+   WIRE_PTR = P;
+   RC       = 0;
+   ALLOC ABA_REC;
+
+   KEYIN = WIRE_REC.ABA_RTG;
+   HOPS  = 0;
+
+ RTG_LOOP:
+   ON KEY(ABAFILE) BEGIN;
+      RC = 21; GOTO RTG_END;
+   END;
+   READ FILE(ABAFILE) INTO(ABA_REC) KEY(KEYIN);
+
+   /* Follow up to 1 forwarding hop on merged institutions.         */
+   IF ABA_REC.STATUS_CD = 'I' & ABA_REC.NEW_ROUTING ^= ' ' THEN DO;
+      HOPS = HOPS + 1;
+      IF HOPS > 1 THEN DO; RC = 22; GOTO RTG_END; END;
+      KEYIN = ABA_REC.NEW_ROUTING;
+      GOTO RTG_LOOP;
+   END;
+
+   IF ABA_REC.STATUS_CD ^= 'A' THEN DO;
+      RC = 23; GOTO RTG_END;
+   END;
+
+   /* Service code 01 = Fedwire participant. Otherwise reject.      */
+   IF ABA_REC.SERVICE_CODE ^= '01' THEN DO;
+      RC = 24; GOTO RTG_END;
+   END;
+
+   WIRE_REC.ABA_RTG  = ABA_REC.ABA_RTN;
+   WIRE_REC.STATUS_CD = 'RTGD';
+   RC = 0;
+
+ RTG_END:
+   FREE ABA_REC;
+   RETURN;
+ END ROUTE_LKUP;

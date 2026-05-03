@@ -1,0 +1,59 @@
+ *PROCESS MARGINS(2,72);
+ /*****************************************************************/
+ /*  SCREEN_OFAC  -  OFAC SDN list screening.                       */
+ /*                                                                 */
+ /*  Loads the SDN list from DD:OFAC into an in-memory table on    */
+ /*  first call, then performs a case-insensitive substring match  */
+ /*  against the ordering customer, beneficiary, and remittance.   */
+ /*                                                                 */
+ /*  RC = 0  no hit                                                */
+ /*  RC = 1  hit (caller decides whether to park / reject)         */
+ /*****************************************************************/
+ SCREEN_OFAC: PROC(P, RC) REORDER;
+
+   %INCLUDE WIRE_REC;
+
+   DCL  P    POINTER;
+   DCL  RC   FIXED BIN(31);
+   DCL  WIRE_PTR POINTER;
+
+   DCL  SDN_TBL(50000) CHAR(70) VARYING CONTROLLED;
+   DCL  SDN_N          FIXED BIN(31) STATIC INIT(0);
+   DCL  LOADED         BIT(1) STATIC INIT('0'B);
+
+   DCL  OFAC      FILE RECORD INPUT;
+   DCL  REC       CHAR(70) VARYING;
+   DCL  I         FIXED BIN(31);
+
+   WIRE_PTR = P;
+   RC       = 0;
+
+   IF ^LOADED THEN DO;
+      ALLOC SDN_TBL;
+      ON ENDFILE(OFAC) GOTO LOAD_DONE;
+      OPEN FILE(OFAC) RECORD INPUT;
+      DO WHILE ('1'B);
+         READ FILE(OFAC) INTO(REC);
+         SDN_N = SDN_N + 1;
+         /* Names are pre-uppercased by the loader.                 */
+         SDN_TBL(SDN_N) = REC;
+      END;
+   LOAD_DONE:
+      CLOSE FILE(OFAC);
+      LOADED = '1'B;
+   END;
+
+   /* Substring scan. Hits any of: ordering / beneficiary / remit.  */
+   DO I = 1 TO SDN_N;
+      IF INDEX(WIRE_REC.ORDER_CUST, SDN_TBL(I)) > 0 |
+         INDEX(WIRE_REC.BENE_CUST,  SDN_TBL(I)) > 0 |
+         INDEX(WIRE_REC.REMIT_INFO, SDN_TBL(I)) > 0 THEN DO;
+         WIRE_REC.OFAC_HIT = 'Y';
+         RC = 1;
+         RETURN;
+      END;
+   END;
+
+   WIRE_REC.OFAC_HIT = 'N';
+   RETURN;
+ END SCREEN_OFAC;

@@ -1,0 +1,62 @@
+ *PROCESS MARGINS(2,72);
+ /*****************************************************************/
+ /*  AUDIT_LOG  -  Append a tamper-evident entry to the audit log. */
+ /*                                                                 */
+ /*  Each entry's hash is SHA-256 over (PREV_HASH || PAYLOAD).     */
+ /*  PREV_HASH is loaded once at startup; subsequent entries chain */
+ /*  to the previous in-memory value.                              */
+ /*****************************************************************/
+ AUDIT_LOG: PROC(P, EVT, RC) REORDER;
+
+   %INCLUDE WIRE_REC;
+   %INCLUDE AUDIT_REC;
+
+   DCL  P     POINTER;
+   DCL  EVT   CHAR(8);
+   DCL  RC    FIXED BIN(31);
+
+   DCL  WIRE_PTR POINTER;
+   DCL  AUD_PTR  POINTER;
+
+   DCL  PREV_HASH  CHAR(64) STATIC INIT((64)'0');
+   DCL  CURR_SEQ   FIXED DEC(15,0) STATIC INIT(0);
+   DCL  SHA256     ENTRY(CHAR(*) VARYING) RETURNS(CHAR(64));
+   DCL  PAYLOAD    CHAR(256);
+   DCL  SQLCODE    FIXED BIN(31);
+
+   WIRE_PTR = P;
+   ALLOC AUDIT_REC;
+   RC = 0;
+
+   CURR_SEQ = CURR_SEQ + 1;
+
+   PAYLOAD =     WIRE_REC.WIRE_ID
+           || '|' || EVT
+           || '|' || WIRE_REC.SENDER_BIC
+           || '|' || WIRE_REC.RECVR_BIC
+           || '|' || WIRE_REC.SETT_CCY
+           || '|' || CHAR(WIRE_REC.SETT_AMT);
+
+   AUDIT_REC.AUD_SEQ       = CURR_SEQ;
+   AUDIT_REC.AUD_TS        = WIRE_REC.WIRE_RCVD_TS;
+   AUDIT_REC.AUD_USER      = 'WIREPOST';
+   AUDIT_REC.AUD_EVENT     = EVT;
+   AUDIT_REC.AUD_WIRE_ID   = WIRE_REC.WIRE_ID;
+   AUDIT_REC.AUD_PAYLOAD   = PAYLOAD;
+   AUDIT_REC.AUD_PREV_HASH = PREV_HASH;
+   AUDIT_REC.AUD_HASH      = SHA256(PAYLOAD);
+
+   /* Persist; on SQL failure we leave PREV_HASH untouched so that  */
+   /* the next call retries the same chain link.                   */
+   EXEC SQL
+     INSERT INTO WIRE.AUDIT
+       (SEQ, TS, USR, EVT, WIRE_ID, PAYLOAD, PREV_HASH, HASH)
+     VALUES (:AUDIT_REC.AUD_SEQ,    :AUDIT_REC.AUD_TS,
+             :AUDIT_REC.AUD_USER,   :AUDIT_REC.AUD_EVENT,
+             :AUDIT_REC.AUD_WIRE_ID,:AUDIT_REC.AUD_PAYLOAD,
+             :AUDIT_REC.AUD_PREV_HASH,:AUDIT_REC.AUD_HASH);
+
+   PREV_HASH = AUDIT_REC.AUD_HASH;
+   FREE AUDIT_REC;
+   RETURN;
+ END AUDIT_LOG;

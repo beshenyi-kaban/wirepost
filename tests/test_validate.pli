@@ -1,0 +1,33 @@
+ *PROCESS MARGINS(2,72);
+ /*****************************************************************/
+ /*  Spot tests for VALIDATE / CK_ABA / CK_IBAN / CCY_OK.          */
+ /*  Run as a standalone job with DD:SYSPRINT for output.          */
+ /*****************************************************************/
+ TEST_VALIDATE: PROC OPTIONS(MAIN);
+
+   DCL  CK_ABA   ENTRY(CHAR(9))  RETURNS(BIT(1));
+   DCL  CK_IBAN  ENTRY(CHAR(34)) RETURNS(BIT(1));
+   DCL  CCY_OK   ENTRY(CHAR(3))  RETURNS(BIT(1));
+
+   /* Known valid ABA: 011000015 (Federal Reserve Bank of Boston).  */
+   IF CK_ABA('011000015') THEN
+      PUT SKIP LIST('OK   ABA 011000015');
+   ELSE
+      PUT SKIP LIST('FAIL ABA 011000015');
+
+   IF ^CK_ABA('011000016') THEN
+      PUT SKIP LIST('OK   ABA bad checksum rejected');
+   ELSE
+      PUT SKIP LIST('FAIL ABA bad checksum accepted');
+
+   /* Known valid IBAN: GB82WEST12345698765432                      */
+   IF CK_IBAN('GB82WEST12345698765432            ') THEN
+      PUT SKIP LIST('OK   IBAN GB82WEST...');
+   ELSE
+      PUT SKIP LIST('FAIL IBAN GB82WEST...');
+
+   IF CCY_OK('USD') THEN PUT SKIP LIST('OK   USD');
+   IF CCY_OK('EUR') THEN PUT SKIP LIST('OK   EUR');
+   IF ^CCY_OK('XXX') THEN PUT SKIP LIST('OK   XXX rejected');
+
+ END TEST_VALIDATE;

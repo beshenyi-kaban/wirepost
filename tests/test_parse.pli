@@ -1,0 +1,34 @@
+ *PROCESS MARGINS(2,72);
+ /*****************************************************************/
+ /*  Smoke tests for PARSE_MT103 / PARSE_FEDW.                     */
+ /*****************************************************************/
+ TEST_PARSE: PROC OPTIONS(MAIN);
+
+   %INCLUDE WIRE_REC;
+
+   DCL  WIRE_PTR  POINTER;
+   DCL  PARSE_MT103 ENTRY(CHAR(*) VARYING, POINTER, FIXED BIN(31));
+   DCL  PARSE_FEDW  ENTRY(CHAR(*) VARYING, POINTER, FIXED BIN(31));
+   DCL  RC          FIXED BIN(31);
+   DCL  MSG         CHAR(2000) VARYING;
+
+   /* Minimal MT103 -- USD 12,345.67 from CHASUS33 to DEUTDEFF.     */
+   MSG = '{1:F01CHASUS33AXXX0000000000}{2:I103DEUTDEFFXXX}{4:'
+      || ':20:TXNREF0001'
+      || ':32A:250930USD12345,67'
+      || ':50K:ACME CORP NEW YORK'
+      || ':52A:CHASUS33'
+      || ':57A:DEUTDEFF'
+      || ':59:/DE89370400440532013000HANS MUELLER'
+      || ':70:INVOICE 4711'
+      || ':71A:OUR'
+      || '-}';
+
+   CALL PARSE_MT103(MSG, WIRE_PTR, RC);
+   PUT SKIP LIST('PARSE MT103 RC=', RC);
+   PUT SKIP LIST('TXN_AMT=', WIRE_REC.TXN_AMT, ' CCY=', WIRE_REC.TXN_CCY);
+   PUT SKIP LIST('SENDER=', WIRE_REC.SENDER_BIC, ' RECVR=',
+                  WIRE_REC.RECVR_BIC);
+   PUT SKIP LIST('REF=', WIRE_REC.TXN_REF);
+
+ END TEST_PARSE;

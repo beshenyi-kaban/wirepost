@@ -1,0 +1,177 @@
+ *PROCESS MARGINS(2,72);
+ /*****************************************************************/
+ /*  VALIDATE  -  Field-level + business-rule validation.          */
+ /*                                                                 */
+ /*  Returns RC = 0 on success.  Non-zero RC corresponds to an     */
+ /*  ISO 20022 reason code stored in REJ_REASON.                   */
+ /*****************************************************************/
+ VALIDATE: PROC(P, RC) REORDER;
+
+   %INCLUDE WIRE_REC;
+
+   DCL  P     POINTER;
+   DCL  RC    FIXED BIN(31);
+   DCL  WIRE_PTR POINTER;
+   DCL  CK_BIC   ENTRY(CHAR(11)) RETURNS(BIT(1));
+   DCL  CK_IBAN  ENTRY(CHAR(34)) RETURNS(BIT(1));
+   DCL  CK_ABA   ENTRY(CHAR(9))  RETURNS(BIT(1));
+   DCL  CCY_OK   ENTRY(CHAR(3))  RETURNS(BIT(1));
+   DCL  CUTOFF_OK ENTRY(CHAR(26)) RETURNS(BIT(1));
+
+   WIRE_PTR = P;
+   RC       = 0;
+
+   /* Currency must be a known ISO 4217 code.                       */
+   IF ^CCY_OK(WIRE_REC.TXN_CCY) THEN DO;
+      WIRE_REC.REJ_REASON = 'AM02';
+      RC = 1; RETURN;
+   END;
+
+   /* Amount must be positive and below the bank's per-wire cap of  */
+   /* USD 250 million (stored in cents).                            */
+   IF WIRE_REC.TXN_AMT <= 0 THEN DO;
+      WIRE_REC.REJ_REASON = 'AM01';
+      RC = 2; RETURN;
+   END;
+   IF WIRE_REC.TXN_AMT > 25000000000 THEN DO;
+      WIRE_REC.REJ_REASON = 'AM02';
+      RC = 3; RETURN;
+   END;
+
+   /* BIC syntactic check (8 or 11 alpha-num).                      */
+   IF WIRE_REC.WIRE_SRC = 'MT03' THEN DO;
+      IF ^CK_BIC(WIRE_REC.SENDER_BIC) THEN DO;
+         WIRE_REC.REJ_REASON = 'BE04';
+         RC = 4; RETURN;
+      END;
+      IF ^CK_BIC(WIRE_REC.RECVR_BIC) THEN DO;
+         WIRE_REC.REJ_REASON = 'BE04';
+         RC = 5; RETURN;
+      END;
+   END;
+   ELSE DO;
+      IF ^CK_ABA(WIRE_REC.ABA_RTG) THEN DO;
+         WIRE_REC.REJ_REASON = 'RC01';
+         RC = 6; RETURN;
+      END;
+   END;
+
+   /* Beneficiary account: IBAN if first two chars alpha, else NSC. */
+   IF VERIFY(SUBSTR(WIRE_REC.BENE_ACCT,1,2),
+             'ABCDEFGHIJKLMNOPQRSTUVWXYZ') = 0 THEN DO;
+      IF ^CK_IBAN(WIRE_REC.BENE_ACCT) THEN DO;
+         WIRE_REC.REJ_REASON = 'AC01';
+         RC = 7; RETURN;
+      END;
+   END;
+
+   /* End-of-day cutoff -- wires received before 17:00 ET settle    */
+   /* same day. Later wires roll forward.                           */
+   IF ^CUTOFF_OK(WIRE_REC.WIRE_RCVD_TS) THEN DO;
+      WIRE_REC.REJ_REASON = 'TM01';
+      RC = 8; RETURN;
+   END;
+
+   WIRE_REC.STATUS_CD = 'VALD';
+   RETURN;
+ END VALIDATE;
+
+ /*****************************************************************/
+ /*  CK_BIC -- 8 or 11 char alphanumeric.                          */
+ /*****************************************************************/
+ CK_BIC: PROC(B) RETURNS(BIT(1));
+   DCL  B   CHAR(11);
+   DCL  L   FIXED BIN(31);
+   L = LENGTH(TRIM(B));
+   IF L ^= 8 & L ^= 11 THEN RETURN ('0'B);
+   IF VERIFY(SUBSTR(B,1,L),
+       'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789') ^= 0 THEN
+      RETURN ('0'B);
+   RETURN ('1'B);
+ END CK_BIC;
+
+ /*****************************************************************/
+ /*  CK_ABA -- 9-digit ABA routing number, mod-10 checksum.        */
+ /*  Per ABA spec: weights 3,7,1,3,7,1,3,7,1 over the 9 digits;    */
+ /*  weighted sum must be divisible by 10.                         */
+ /*****************************************************************/
+ CK_ABA: PROC(A) RETURNS(BIT(1));
+   DCL  A    CHAR(9);
+   DCL  W(9) FIXED BIN(31) STATIC INIT(3,7,1,3,7,1,3,7,1);
+   DCL  S    FIXED BIN(31) INIT(0);
+   DCL  I    FIXED BIN(31);
+   DCL  D    FIXED BIN(31);
+   IF VERIFY(A, '0123456789') ^= 0 THEN RETURN ('0'B);
+   DO I = 1 TO 9;
+      D = SUBSTR(A,I,1) - '0';
+      S = S + D * W(I);
+   END;
+   IF MOD(S, 10) = 0 THEN RETURN ('1'B);
+   RETURN ('0'B);
+ END CK_ABA;
+
+ /*****************************************************************/
+ /*  CK_IBAN -- mod-97 check on the rearranged IBAN.               */
+ /*  Letters A..Z are mapped to 10..35.                            */
+ /*****************************************************************/
+ CK_IBAN: PROC(IB) RETURNS(BIT(1));
+   DCL  IB   CHAR(34);
+   DCL  T    CHAR(70) VARYING INIT('');
+   DCL  R    CHAR(70) VARYING INIT('');
+   DCL  C    CHAR(1);
+   DCL  V    FIXED BIN(31);
+   DCL  I    FIXED BIN(31);
+   DCL  L    FIXED BIN(31);
+   DCL  REM  FIXED BIN(63) INIT(0);
+   DCL  D    FIXED BIN(31);
+
+   L = LENGTH(TRIM(IB));
+   IF L < 15 THEN RETURN ('0'B);
+
+   /* Move first 4 chars to the end.                                */
+   R = SUBSTR(IB,5,L-4) || SUBSTR(IB,1,4);
+
+   DO I = 1 TO LENGTH(R);
+      C = SUBSTR(R,I,1);
+      IF C >= 'A' & C <= 'Z' THEN DO;
+         V = RANK(C) - RANK('A') + 10;
+         T = T || TRIM(CHAR(V));
+      END;
+      ELSE
+         T = T || C;
+   END;
+
+   DO I = 1 TO LENGTH(T);
+      D = SUBSTR(T,I,1) - '0';
+      REM = MOD(REM*10 + D, 97);
+   END;
+   IF REM = 1 THEN RETURN ('1'B);
+   RETURN ('0'B);
+ END CK_IBAN;
+
+ /*****************************************************************/
+ /*  CCY_OK  -- whitelist of accepted ISO 4217 codes.              */
+ /*  Restricted to the 12 currencies the bank settles directly.    */
+ /*****************************************************************/
+ CCY_OK: PROC(CCY) RETURNS(BIT(1));
+   DCL  CCY    CHAR(3);
+   DCL  LIST   CHAR(48) STATIC INIT(
+        'USDEURGBPJPYCHFCADAUDHKDSGDSEKNOKDKK');
+   IF INDEX(LIST, CCY) > 0 THEN RETURN ('1'B);
+   RETURN ('0'B);
+ END CCY_OK;
+
+ /*****************************************************************/
+ /*  CUTOFF_OK  -- received before 17:00 ET (= 21:00 UTC, no DST). */
+ /*  Timestamp format: YYYY-MM-DDTHH:MM:SS.ffffff (UTC).           */
+ /*****************************************************************/
+ CUTOFF_OK: PROC(TS) RETURNS(BIT(1));
+   DCL  TS   CHAR(26);
+   DCL  H    FIXED BIN(31);
+   DCL  M    FIXED BIN(31);
+   H = SUBSTR(TS,12,2);
+   M = SUBSTR(TS,15,2);
+   /* Cutoff 21:00 UTC.                                             */
+   IF H >= 21 THEN RETURN ('0'B);
+   RETURN ('1'B);
+ END CUTOFF_OK;

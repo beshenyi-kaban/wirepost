@@ -1,0 +1,112 @@
+ *PROCESS MARGINS(2,72);
+ /*****************************************************************/
+ /*  PARSE_MT103  -  SWIFT MT103 single-customer credit transfer.  */
+ /*                                                                 */
+ /*  Tag layout (subset):                                           */
+ /*    :20:   sender's transaction reference                        */
+ /*    :32A:  value date / currency / amount  (YYMMDDCCC#####,##)   */
+ /*    :50K:  ordering customer (4 lines x 35)                      */
+ /*    :52A:  ordering institution (BIC)                            */
+ /*    :57A:  account-with institution                              */
+ /*    :59:   beneficiary (account + 4 lines x 35)                  */
+ /*    :70:   remittance information                                */
+ /*    :71A:  details of charges (OUR/SHA/BEN)                      */
+ /*****************************************************************/
+ PARSE_MT103: PROC(RAW, P_OUT, RC) REORDER;
+
+   %INCLUDE WIRE_REC;
+
+   DCL  RAW       CHAR(*) VARYING;
+   DCL  P_OUT     POINTER;
+   DCL  RC        FIXED BIN(31);
+
+   DCL  WIRE_PTR  POINTER;
+   DCL  I         FIXED BIN(31);
+   DCL  J         FIXED BIN(31);
+   DCL  TAG       CHAR(5) VARYING;
+   DCL  VAL       CHAR(500) VARYING;
+   DCL  AMT_RAW   CHAR(20) VARYING;
+   DCL  AMT_NUM   FIXED DEC(17,2);
+
+   ALLOC WIRE_REC;
+   P_OUT = WIRE_PTR;
+   RC    = 0;
+
+   /* Initialise. CHAR fields are blank-padded automatically.       */
+   WIRE_REC.WIRE_SRC   = 'MT03';
+   WIRE_REC.STATUS_CD  = 'RCVD';
+   WIRE_REC.OFAC_HIT   = 'N';
+
+   /* ---- :20: transaction reference ------------------------------*/
+   I = INDEX(RAW, ':20:');
+   IF I = 0 THEN DO; RC = 11; RETURN; END;
+   J = INDEX(SUBSTR(RAW, I+4), ':');
+   WIRE_REC.TXN_REF = SUBSTR(RAW, I+4, J-1);
+
+   /* ---- :32A: value date / ccy / amount -------------------------*/
+   /* Format: 6 digits date, 3 alpha ccy, then amount with comma    */
+   /* as the decimal separator. Examples:                           */
+   /*    250930USD1234567,89                                        */
+   /*    250930JPY1500000,                                          */
+   I = INDEX(RAW, ':32A:');
+   IF I = 0 THEN DO; RC = 12; RETURN; END;
+   J = INDEX(SUBSTR(RAW, I+5), ':');
+   VAL = SUBSTR(RAW, I+5, J-1);
+
+   WIRE_REC.TXN_CCY = SUBSTR(VAL, 7, 3);
+   AMT_RAW          = SUBSTR(VAL, 10);
+   /* SWIFT uses ',' as the decimal mark; convert to '.' for PL/I.  */
+   J = INDEX(AMT_RAW, ',');
+   IF J > 0 THEN
+      AMT_RAW = SUBSTR(AMT_RAW, 1, J-1) || '.' || SUBSTR(AMT_RAW, J+1);
+   /* All ISO currencies stored in cents (minor units * 100).       */
+   AMT_NUM            = AMT_RAW;
+   WIRE_REC.TXN_AMT   = AMT_NUM * 100;
+   WIRE_REC.SETT_CCY  = WIRE_REC.TXN_CCY;
+   WIRE_REC.SETT_AMT  = WIRE_REC.TXN_AMT;
+   WIRE_REC.FX_RATE   = 1;
+
+   /* ---- :50K: ordering customer (multi-line, take first line) ---*/
+   I = INDEX(RAW, ':50K:');
+   IF I > 0 THEN DO;
+      J = INDEX(SUBSTR(RAW, I+5), ':');
+      WIRE_REC.ORDER_CUST = SUBSTR(RAW, I+5, J-1);
+   END;
+
+   /* ---- :52A: ordering institution BIC --------------------------*/
+   I = INDEX(RAW, ':52A:');
+   IF I > 0 THEN DO;
+      J = INDEX(SUBSTR(RAW, I+5), ':');
+      WIRE_REC.SENDER_BIC = SUBSTR(RAW, I+5, J-1);
+   END;
+
+   /* ---- :57A: account-with institution --------------------------*/
+   I = INDEX(RAW, ':57A:');
+   IF I > 0 THEN DO;
+      J = INDEX(SUBSTR(RAW, I+5), ':');
+      WIRE_REC.RECVR_BIC = SUBSTR(RAW, I+5, J-1);
+   END;
+
+   /* ---- :59: beneficiary (account + name) -----------------------*/
+   I = INDEX(RAW, ':59:');
+   IF I > 0 THEN DO;
+      J = INDEX(SUBSTR(RAW, I+4), ':');
+      VAL = SUBSTR(RAW, I+4, J-1);
+      /* First line begins with '/' followed by account number.     */
+      IF SUBSTR(VAL, 1, 1) = '/' THEN DO;
+         WIRE_REC.BENE_ACCT = SUBSTR(VAL, 2, 34);
+         WIRE_REC.BENE_CUST = SUBSTR(VAL, 36);
+      END;
+      ELSE
+         WIRE_REC.BENE_CUST = VAL;
+   END;
+
+   /* ---- :70: remittance information -----------------------------*/
+   I = INDEX(RAW, ':70:');
+   IF I > 0 THEN DO;
+      J = INDEX(SUBSTR(RAW, I+4), ':');
+      WIRE_REC.REMIT_INFO = SUBSTR(RAW, I+4, J-1);
+   END;
+
+   RETURN;
+ END PARSE_MT103;

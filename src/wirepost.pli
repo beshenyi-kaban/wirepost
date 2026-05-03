@@ -1,0 +1,137 @@
+ *PROCESS MARGINS(2,72) LIMITS(EXTNAME(31));
+ /*****************************************************************/
+ /*  WIREPOST  -  Main batch driver.                                */
+ /*                                                                 */
+ /*  Reads the inbound queue (DD:INWIRE), dispatches each message   */
+ /*  through parse / validate / screen / route / fx / post / audit. */
+ /*  Failures are written to DD:REJWIRE; successes to DD:OUTSETT.   */
+ /*****************************************************************/
+ WIREPOST: PROC OPTIONS(MAIN) REORDER;
+
+   %INCLUDE WIRE_REC;
+   %INCLUDE AUDIT_REC;
+
+   DCL  WIRE_PTR    POINTER;
+   DCL  AUD_PTR     POINTER;
+   DCL  IN_REC      CHAR(2000) VARYING;
+   DCL  RC          FIXED BIN(31) INIT(0);
+   DCL  N_PROC      FIXED BIN(31) INIT(0);
+   DCL  N_REJ       FIXED BIN(31) INIT(0);
+
+   DCL  INWIRE      FILE RECORD INPUT;
+   DCL  REJWIRE     FILE RECORD OUTPUT;
+   DCL  OUTSETT     FILE RECORD OUTPUT;
+
+   /* External entrypoints */
+   DCL  PARSE_MT103 ENTRY(CHAR(*) VARYING, POINTER, FIXED BIN(31));
+   DCL  PARSE_FEDW  ENTRY(CHAR(*) VARYING, POINTER, FIXED BIN(31));
+   DCL  VALIDATE    ENTRY(POINTER, FIXED BIN(31));
+   DCL  SCREEN_OFAC ENTRY(POINTER, FIXED BIN(31));
+   DCL  ROUTE_LKUP  ENTRY(POINTER, FIXED BIN(31));
+   DCL  FX_CONVERT  ENTRY(POINTER, FIXED BIN(31));
+   DCL  POST_GL     ENTRY(POINTER, FIXED BIN(31));
+   DCL  AUDIT_LOG   ENTRY(POINTER, CHAR(8), FIXED BIN(31));
+   DCL  FEE_APPLY   ENTRY(POINTER, FIXED BIN(31));
+
+   ALLOC WIRE_REC;
+
+   ON ENDFILE(INWIRE) GOTO DRIVER_EOF;
+
+   OPEN FILE(INWIRE) RECORD INPUT;
+   OPEN FILE(REJWIRE) RECORD OUTPUT;
+   OPEN FILE(OUTSETT) RECORD OUTPUT;
+
+ DRIVER_LOOP:
+   DO WHILE ('1'B);
+     READ FILE(INWIRE) INTO(IN_REC);
+
+     /* Dispatch by message family.  Fedwire records start with     */
+     /* '{1100' tag; SWIFT MT103 with '{1:F01'.                     */
+     IF SUBSTR(IN_REC, 1, 5) = '{1100' THEN
+        CALL PARSE_FEDW(IN_REC, WIRE_PTR, RC);
+     ELSE IF SUBSTR(IN_REC, 1, 6) = '{1:F01' THEN
+        CALL PARSE_MT103(IN_REC, WIRE_PTR, RC);
+     ELSE
+        RC = 99;        /* unknown format */
+
+     IF RC ^= 0 THEN DO;
+        CALL REJECT(IN_REC, 'PARSE');
+        ITERATE DRIVER_LOOP;
+     END;
+
+     CALL VALIDATE(WIRE_PTR, RC);
+     IF RC ^= 0 THEN DO;
+        CALL REJECT(IN_REC, 'VALID');
+        ITERATE DRIVER_LOOP;
+     END;
+
+     CALL SCREEN_OFAC(WIRE_PTR, RC);
+     IF RC ^= 0 THEN DO;
+        /* Possible sanctions hit -- park for manual review.        */
+        /* AUDIT_LOG records the hit before we drop the wire so     */
+        /* the chain shows a tamper-evident trail.                  */
+        CALL AUDIT_LOG(WIRE_PTR, 'OFACHIT ', RC);
+        CALL REJECT(IN_REC, 'OFAC');
+        ITERATE DRIVER_LOOP;
+     END;
+
+     CALL ROUTE_LKUP(WIRE_PTR, RC);
+     IF RC ^= 0 THEN DO;
+        CALL REJECT(IN_REC, 'RTNG');
+        ITERATE DRIVER_LOOP;
+     END;
+
+     CALL FX_CONVERT(WIRE_PTR, RC);
+     IF RC ^= 0 THEN DO;
+        CALL REJECT(IN_REC, 'FXER');
+        ITERATE DRIVER_LOOP;
+     END;
+
+     CALL FEE_APPLY(WIRE_PTR, RC);
+
+     CALL POST_GL(WIRE_PTR, RC);
+     IF RC ^= 0 THEN DO;
+        CALL REJECT(IN_REC, 'POST');
+        ITERATE DRIVER_LOOP;
+     END;
+
+     /* Audit AFTER posting commits, so we never log a wire that    */
+     /* failed to post.                                             */
+     CALL AUDIT_LOG(WIRE_PTR, 'POSTED  ', RC);
+
+     CALL EMIT_SETTLEMENT();
+     N_PROC = N_PROC + 1;
+   END;
+
+ DRIVER_EOF:
+   CLOSE FILE(INWIRE);
+   CLOSE FILE(REJWIRE);
+   CLOSE FILE(OUTSETT);
+
+   PUT SKIP LIST('WIREPOST  PROCESSED=', N_PROC, ' REJECTED=', N_REJ);
+   RETURN;
+
+ /*-----------------------------------------------------------------*/
+ REJECT: PROC(RAW, RSN);
+   DCL  RAW    CHAR(*) VARYING;
+   DCL  RSN    CHAR(*);
+   DCL  OUTBUF CHAR(2100) VARYING;
+   OUTBUF = RSN || '|' || RAW;
+   WRITE FILE(REJWIRE) FROM(OUTBUF);
+   N_REJ = N_REJ + 1;
+ END REJECT;
+
+ /*-----------------------------------------------------------------*/
+ EMIT_SETTLEMENT: PROC;
+   DCL  SETT_REC CHAR(512) VARYING;
+   /* Pipe-delimited settlement record, consumed by the EOD job.    */
+   SETT_REC =      WIRE_REC.WIRE_ID
+            || '|' || WIRE_REC.SENDER_BIC
+            || '|' || WIRE_REC.RECVR_BIC
+            || '|' || WIRE_REC.SETT_CCY
+            || '|' || CHAR(WIRE_REC.SETT_AMT)
+            || '|' || WIRE_REC.TXN_REF;
+   WRITE FILE(OUTSETT) FROM(SETT_REC);
+ END EMIT_SETTLEMENT;
+
+ END WIREPOST;

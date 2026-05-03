@@ -1,0 +1,77 @@
+ *PROCESS MARGINS(2,72);
+ /*****************************************************************/
+ /*  PARSE_FEDW  -  Fedwire FAIM 3.x type 10 customer transfer.    */
+ /*                                                                 */
+ /*  Tag-based; tags are 4 ASCII digits enclosed in braces, e.g.    */
+ /*  {1500} for amount.  Amounts are 12 digits, no decimal point;   */
+ /*  always implied two decimal places (cents).                     */
+ /*****************************************************************/
+ PARSE_FEDW: PROC(RAW, P_OUT, RC) REORDER;
+
+   %INCLUDE WIRE_REC;
+
+   DCL  RAW       CHAR(*) VARYING;
+   DCL  P_OUT     POINTER;
+   DCL  RC        FIXED BIN(31);
+
+   DCL  WIRE_PTR  POINTER;
+   DCL  GET_TAG   ENTRY(CHAR(*) VARYING, CHAR(4))
+                  RETURNS(CHAR(500) VARYING);
+   DCL  V         CHAR(500) VARYING;
+
+   ALLOC WIRE_REC;
+   P_OUT = WIRE_PTR;
+   RC    = 0;
+
+   WIRE_REC.WIRE_SRC  = 'FEDW';
+   WIRE_REC.STATUS_CD = 'RCVD';
+   WIRE_REC.OFAC_HIT  = 'N';
+
+   /* Sender input sequence number ({1510}) is used as TXN_REF.     */
+   V = GET_TAG(RAW, '1510');
+   WIRE_REC.TXN_REF = V;
+
+   /* Sender ABA ({3100}) -> map to BIC later in ROUTE.             */
+   V = GET_TAG(RAW, '3100');
+   WIRE_REC.ABA_RTG = SUBSTR(V, 1, 9);
+
+   /* Amount tag {2000} -- 12 digits implied 2dp.                   */
+   V = GET_TAG(RAW, '2000');
+   WIRE_REC.TXN_CCY  = 'USD';     /* Fedwire is USD-only            */
+   WIRE_REC.TXN_AMT  = V;         /* implicit conversion            */
+   WIRE_REC.SETT_CCY = 'USD';
+   WIRE_REC.SETT_AMT = WIRE_REC.TXN_AMT;
+   WIRE_REC.FX_RATE  = 1;
+
+   /* Originator name {5000}, beneficiary {4200}, info {6000}.      */
+   WIRE_REC.ORDER_CUST = GET_TAG(RAW, '5000');
+   V                   = GET_TAG(RAW, '4200');
+   WIRE_REC.BENE_ACCT  = SUBSTR(V, 1, 34);
+   WIRE_REC.BENE_CUST  = SUBSTR(V, 35);
+   WIRE_REC.REMIT_INFO = GET_TAG(RAW, '6000');
+
+   RETURN;
+ END PARSE_FEDW;
+
+ /*****************************************************************/
+ /*  GET_TAG  -  Extract the value following {nnnn} up to the next */
+ /*              '{' or end of string. Returns '' if not found.    */
+ /*****************************************************************/
+ GET_TAG: PROC(RAW, TAG) RETURNS(CHAR(500) VARYING);
+   DCL  RAW    CHAR(*) VARYING;
+   DCL  TAG    CHAR(4);
+   DCL  PAT    CHAR(6);
+   DCL  I      FIXED BIN(31);
+   DCL  J      FIXED BIN(31);
+   DCL  S      CHAR(500) VARYING;
+
+   PAT = '{' || TAG || '}';
+   I = INDEX(RAW, PAT);
+   IF I = 0 THEN RETURN ('');
+   J = INDEX(SUBSTR(RAW, I+6), '{');
+   IF J = 0 THEN
+      S = SUBSTR(RAW, I+6);
+   ELSE
+      S = SUBSTR(RAW, I+6, J-1);
+   RETURN (S);
+ END GET_TAG;
